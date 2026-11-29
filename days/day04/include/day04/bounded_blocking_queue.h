@@ -59,68 +59,163 @@
 #include <stdexcept>
 #include <utility>
 
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <unistd.h>
+
 template <typename T>
 class BoundedBlockingQueue {
 public:
-    explicit BoundedBlockingQueue(std::size_t capacity) {
-        (void)capacity;
-        // TODO
+    explicit BoundedBlockingQueue(std::size_t capacity) : capacity_(capacity) {
+      if (capacity == 0) {
+          throw std::invalid_argument("Capacity must be at least 1.");
+      }
     }
 
     bool push(T value) {
-        (void)value;
-        // TODO
-        return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        not_full_.wait(lock, [this] {
+            return closed_ || queue_.size() < capacity();
+        });
+
+        if (closed_) {
+            return false;
+        }
+
+        queue_.push_back(std::move(value));
+
+        lock.unlock();
+        not_empty_.notify_one();
+        return true;
     }
 
     std::optional<T> pop() {
-        // TODO
-        return std::nullopt;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        not_empty_.wait(lock, [this] {
+            return closed_ || !queue_.empty();
+        });
+
+        if (queue_.empty()) {
+            return std::nullopt;
+        }
+
+        T value = std::move(queue_.front());
+        queue_.pop_front();
+
+        lock.unlock();
+        not_full_.notify_one();
+        return std::optional<T>{std::move(value)};
     }
 
     bool tryPush(T value) {
-        (void)value;
-        // TODO
-        return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        if (closed_ || queue_.size() == capacity()) {
+            return false;
+        }
+
+        queue_.push_back(std::move(value));
+
+        lock.unlock();
+        not_empty_.notify_one();
+        return true;
     }
 
     std::optional<T> tryPop() {
-        // TODO
-        return std::nullopt;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        if (queue_.empty()) {
+            return std::nullopt;
+        }
+
+        T value = std::move(queue_.front());
+        queue_.pop_front();
+
+        lock.unlock();
+        not_full_.notify_one();
+        return std::optional<T>{std::move(value)};
     }
 
     bool pushFor(T value, std::chrono::milliseconds timeout) {
-        (void)value;
-        (void)timeout;
-        // TODO
-        return false;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+
+        bool ready = not_full_.wait_until(lock, deadline, [this] {
+            return closed_ || queue_.size() < capacity_;
+        });
+
+        if (!ready || closed_) {
+            return false;
+        }
+
+        queue_.push_back(std::move(value));
+
+        lock.unlock();
+        not_empty_.notify_one();
+        return true;
     }
 
     std::optional<T> popFor(std::chrono::milliseconds timeout) {
-        (void)timeout;
-        // TODO
-        return std::nullopt;
+        std::unique_lock<std::mutex> lock(mutex_);
+
+        auto deadline = std::chrono::steady_clock::now() + timeout;
+
+        bool ready = not_empty_.wait_until(lock, deadline, [this] {
+            return closed_ || !queue_.empty();
+        });
+
+        if (!ready || queue_.empty()) {
+            return std::nullopt;
+        }
+
+        T value = std::move(queue_.front());
+        queue_.pop_front();
+
+        lock.unlock();
+        not_full_.notify_one();
+
+        return std::optional<T>{std::move(value)};
     }
 
     void close() {
-        // TODO
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (closed_) {
+                return;
+            }
+
+            closed_ = true;
+        }
+
+        not_full_.notify_all();
+        not_empty_.notify_all();
     }
 
     bool closed() const {
-        // TODO
-        return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return closed_;
     }
 
     std::size_t size() const {
-        // TODO
-        return 0;
+        std::lock_guard<std::mutex> lock(mutex_);
+        return queue_.size();
     }
 
     std::size_t capacity() const {
-        // TODO
-        return 0;
+        return capacity_;
     }
 
 private:
-    // TODO: choose your own representation.
+    const std::size_t capacity_;
+    std::deque<T> queue_;
+
+    std::condition_variable not_full_;
+    std::condition_variable not_empty_;
+    mutable std::mutex mutex_;
+
+    bool closed_ = false;
 };
