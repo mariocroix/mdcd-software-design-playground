@@ -50,6 +50,7 @@
 // the pool -- either is fine. Don't use anything that is already a thread
 // pool.
 
+#include "day04/bounded_blocking_queue.h"
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
@@ -61,51 +62,83 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#include <limits>
 
 class ThreadPool {
 public:
-    explicit ThreadPool(std::size_t workers, std::size_t queueCapacity = 0) {
-        (void)workers;
-        (void)queueCapacity;
-        // TODO
+    explicit ThreadPool(std::size_t workers, std::size_t queueCapacity = 0)
+        : tasks_(queueCapacity == 0
+                     ? std::numeric_limits<std::size_t>::max()
+                     : queueCapacity) {
+        if (workers == 0) {
+            throw std::invalid_argument("ThreadPool requires at least one worker");
+        }
+
+        for (std::size_t i = 0; i < workers; ++i) {
+            workers_.emplace_back([this] {
+                while (true) {
+                    auto task = tasks_.pop();
+
+                    if (!task) {
+                        break;
+                    }
+
+                    try {
+                        (*task)();
+                    } catch (...) {
+                        // Prevent an exception from killing the worker thread.
+                    }
+                }
+            });
+        }
     }
 
     ~ThreadPool() { shutdown(); }
 
-    ThreadPool(const ThreadPool&) = delete;
-    ThreadPool& operator=(const ThreadPool&) = delete;
+    ThreadPool(const ThreadPool &) = delete;
+
+    ThreadPool &operator=(const ThreadPool &) = delete;
 
     void execute(std::function<void()> task) {
-        (void)task;
-        // TODO
+        if (!tasks_.push(std::move(task))) {
+            throw std::runtime_error("ThreadPool is shut down");
+        }
     }
 
     bool trySubmit(std::function<void()> task) {
-        (void)task;
-        // TODO
-        return false;
+        return tasks_.tryPush(std::move(task));
     }
 
     void shutdown() {
-        // TODO
+        std::lock_guard<std::mutex> lock(shutdownMutex_);
+
+        tasks_.close();
+
+        for (auto& worker : workers_) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
     }
 
     std::size_t workerCount() const {
-        // TODO
-        return 0;
+        return workers_.size();
     }
 
     // Provided -- nothing to do here. A packaged_task is a function plus a
     // promise: running it fills the future with the value or the exception.
-    template <typename F>
-    auto submit(F f) -> std::future<std::invoke_result_t<F&>> {
-        using R = std::invoke_result_t<F&>;
-        auto task = std::make_shared<std::packaged_task<R()>>(std::move(f));
+    template<typename F>
+    auto submit(F f) -> std::future<std::invoke_result_t<F &> > {
+        using R = std::invoke_result_t<F &>;
+        auto task = std::make_shared<std::packaged_task<R()> >(std::move(f));
         std::future<R> result = task->get_future();
         execute([task] { (*task)(); });
         return result;
     }
 
 private:
-    // TODO: choose your own representation.
+    BoundedBlockingQueue<std::function<void()> > tasks_;
+    std::vector<std::thread> workers_;
+    std::mutex shutdownMutex_;
+    bool stopping_ = false;
 };
