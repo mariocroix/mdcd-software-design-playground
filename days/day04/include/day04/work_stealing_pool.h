@@ -124,8 +124,17 @@ public:
     };
 
     explicit WorkStealingPool(std::size_t workers) {
-        (void)workers;
-        // TODO
+        if (workers == 0) {
+            throw std::invalid_argument("A pool needs at least one worker.");
+        }
+
+        for (std::size_t i = 0; i < workers; ++i) {
+            workers_.push_back(std::make_unique<Worker>());
+        }
+
+        for (std::size_t i = 0; i < workers; ++i) {
+            threads_.emplace_back([this, i] { workerLoop(i); });
+        }
     }
 
     ~WorkStealingPool() { shutdown(); }
@@ -134,28 +143,57 @@ public:
     WorkStealingPool& operator=(const WorkStealingPool&) = delete;
 
     void execute(std::function<void()> task) {
-        (void)task;
-        // TODO
+        if (currentPool_ == this) {
+            unfinishedTasks_.fetch_add(1);
+            Worker& me = *workers_[static_cast<std::size_t>(currentWorkerIndex_)];
+            std::lock_guard<std::mutex> lock(me.mutex_);
+            me.deque_.push_back(std::move(task));
+        } else {
+            unfinishedTasks_.fetch_add(1);
+            if (shuttingDown_) {
+                unfinishedTasks_.fetch_sub(1);
+                throw std::runtime_error("The pool is shutting down.");
+            }
+            std::lock_guard<std::mutex> lock(injectionMutex_);
+            injectionQueue_.push_back(std::move(task));
+        }
     }
 
     void helpUntil(const std::function<bool()>& done) {
-        (void)done;
-        // TODO
+        if (currentPool_ == this) {
+            while (!done()) {
+                Task task;
+                if (tryFindTask(task)) {
+                    runTask(task);
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        } else {
+            while (!done()) {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
     }
 
     void shutdown() {
-        // TODO
+        bool expected = false;
+        if (!shuttingDown_.compare_exchange_strong(expected, true)) {
+            return;
+        }
+
+        while (unfinishedTasks_.load() != 0) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+
+        workersMustExit_ = true;
+        for (std::thread& t : threads_) {
+            t.join();
+        }
     }
 
-    std::size_t workerCount() const {
-        // TODO
-        return 0;
-    }
-
-    std::size_t steals() const {
-        // TODO
-        return 0;
-    }
+    std::size_t workerCount() const { return workers_.size(); }
+    std::size_t steals() const { return stealCount_.load(); }
 
     // Provided. Same idea as ThreadPool::submit.
     template <typename F>
@@ -172,5 +210,81 @@ public:
     }
 
 private:
-    // TODO: choose your own representation.
+    using Task = std::function<void()>;
+
+    struct Worker {
+        std::mutex mutex_;
+        std::deque<Task> deque_;
+    };
+
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::vector<std::thread> threads_;
+
+    std::mutex injectionMutex_;
+    std::deque<Task> injectionQueue_;
+
+    std::atomic<std::size_t> unfinishedTasks_{0};
+    std::atomic<std::size_t> stealCount_{0};
+    std::atomic<bool> shuttingDown_{false};
+    std::atomic<bool> workersMustExit_{false};
+
+    inline static thread_local WorkStealingPool* currentPool_ = nullptr;
+    inline static thread_local int currentWorkerIndex_ = -1;
+
+    void workerLoop(std::size_t index) {
+        currentPool_ = this;
+        currentWorkerIndex_ = static_cast<int>(index);
+
+        while (!workersMustExit_) {
+            Task task;
+            if (tryFindTask(task)) {
+                runTask(task);
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+        }
+    }
+
+    bool tryFindTask(Task& out) {
+        const std::size_t me = static_cast<std::size_t>(currentWorkerIndex_);
+
+        {
+            std::lock_guard<std::mutex> lock(workers_[me]->mutex_);
+            if (!workers_[me]->deque_.empty()) {
+                out = std::move(workers_[me]->deque_.back());
+                workers_[me]->deque_.pop_back();
+                return true;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(injectionMutex_);
+            if (!injectionQueue_.empty()) {
+                out = std::move(injectionQueue_.front());
+                injectionQueue_.pop_front();
+                return true;
+            }
+        }
+
+        const std::size_t n = workers_.size();
+        for (std::size_t k = 1; k < n; ++k) {
+            const std::size_t victim = (me + k) % n;
+            std::lock_guard<std::mutex> lock(workers_[victim]->mutex_);
+            if (!workers_[victim]->deque_.empty()) {
+                out = std::move(workers_[victim]->deque_.front());
+                workers_[victim]->deque_.pop_front();
+                ++stealCount_;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void runTask(Task& task) {
+        try {
+            task();
+        } catch (...) {
+        }
+        unfinishedTasks_.fetch_sub(1);
+    }
 };
